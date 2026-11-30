@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.5
+
+- The .env editor opens in the Raw view by default.
+
 ## 1.0.4
 
 - Selected text stays readable in the Raw view.

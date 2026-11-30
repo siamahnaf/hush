@@ -3,7 +3,7 @@
   const app = document.getElementById("app");
   const logo = document.body.dataset.logo || "";
   const saved = vscode.getState() || {};
-  const ui = { mode: saved.mode === "raw" ? "raw" : "vars", reveal: !!saved.reveal, shown: new Set(), filter: "" };
+  const ui = { mode: saved.mode === "vars" ? "vars" : "raw", reveal: !!saved.reveal, shown: new Set(), filter: "" };
   const isMac = navigator.platform.toUpperCase().includes("MAC");
 
   let text = "";
