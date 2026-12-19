@@ -1,16 +1,17 @@
 import * as os from "node:os";
 import * as vscode from "vscode";
 import { settings } from "../config";
-import { STATE_LINKS, STATE_RECORDS, STATE_UNTRACKED } from "../constants";
+import { STATE_ACTIVITY, STATE_DISMISSED, STATE_LINKS, STATE_PROJECT_LINKS, STATE_RECORDS, STATE_UNTRACKED } from "../constants";
 import { FileHeader, fileAad, infoAad, openFile, openJson, sealFile, sealJson } from "../crypto/envelope";
 import { candidateKeys, deriveId, sha256Hex, VaultKeys } from "../crypto/vault";
 import { DriveRevision } from "../drive/client";
 import { AuthError, NetworkError } from "../drive/oauth";
 import { RemoteFile, RemoteProject } from "../drive/store";
 import { Session } from "../session";
-import { errorMessage, isDirty, isSafeRelativePath, joinRelative, plural, readLocal, relativePath, writeLocal } from "../util";
+import { errorMessage, isDirectory, isDirty, isSafeRelativePath, joinRelative, plural, readLocal, relativePath, writeLocal } from "../util";
 import { addToGitignore, discover, isGitIgnored } from "./discovery";
 import { detectIdentity } from "./identity";
+import { diffKeys, envKeys, isLikelySameProject, KeyDiff, parentDirs, pathScore, similarNames } from "./match";
 
 export type FileStatus =
   | "synced"
@@ -38,6 +39,17 @@ export interface EnvFile {
   syncedAt?: string;
   error?: string;
   gitIgnored?: boolean | null;
+  remoteDevice?: string;
+}
+
+//How a workspace folder found its backup project
+export type MatchKind = "remote" | "folder" | "link" | "alias" | "new";
+
+export interface Suggestion {
+  projectId: string;
+  name: string;
+  matched: number;
+  total: number;
 }
 
 export interface Project {
@@ -45,21 +57,64 @@ export interface Project {
   identity: string;
   projectId: string;
   name: string;
+  driveName?: string;
+  matchedBy: MatchKind;
   folderId?: string;
   infoChecked?: boolean;
   linked: boolean;
+  suggestion?: Suggestion;
   files: EnvFile[];
 }
 
 export interface CloudProject extends RemoteProject {
   name: string;
   identity: string;
+  aliases: string[];
   fileCount: number;
+  updatedAt?: string;
+  duplicate: boolean;
 }
 
 export interface CloudFile {
   path: string;
   remote: RemoteFile;
+  hash?: string;
+  device?: string;
+}
+
+export interface Activity {
+  at: string;
+  kind: "push" | "pull" | "conflict" | "link" | "rename" | "restore" | "delete";
+  text: string;
+  project: string;
+  device?: string;
+}
+
+export interface FileDetail {
+  keys: KeyDiff[];
+  size: number;
+  remoteDevice?: string;
+  remoteSavedAt?: string;
+  revisions: { id: string; modifiedTime: string; keepForever: boolean }[];
+}
+
+export type LinkFileState = "new" | "same" | "differs" | "noFolder";
+
+export interface LinkPlan {
+  projectId: string;
+  name: string;
+  folder: string;
+  folderName: string;
+  files: { path: string; state: LinkFileState }[];
+  folders: { total: number; existing: number };
+  extra: number;
+  ownBackups: number;
+}
+
+export interface LinkChoices {
+  rename: boolean;
+  pull: string[];
+  keep: string[];
 }
 
 export interface BatchResult {
@@ -76,10 +131,24 @@ interface SyncRecord {
   syncedAt: string;
 }
 
+//Encrypted project.hush. aliases are older identities (renamed folders, linked folders, changed remotes)
 interface ProjectInfo {
   v: 1;
   name: string;
   identity: string;
+  aliases?: string[];
+}
+
+interface RemoteIndex {
+  projects: RemoteProject[];
+  infos: Map<string, ProjectInfo | null>;
+  folders: Map<string, string>;
+}
+
+interface RemoteMeta {
+  path: string;
+  device: string;
+  hash: string;
 }
 
 type Progress = (done: number, total: number) => void;
@@ -88,6 +157,8 @@ const PUSH_DELAY = 1500;
 const REFRESH_DELAY = 800;
 const RETRY_DELAYS = [5, 15, 60, 300];
 const LINK_ID = "id:";
+const MAX_ACTIVITY = 200;
+const MAX_SUGGEST_FILES = 60;
 
 export class SyncEngine implements vscode.Disposable {
   projects: Project[] = [];
@@ -97,7 +168,7 @@ export class SyncEngine implements vscode.Disposable {
   private readonly retries = new Map<string, number>();
   private readonly busy = new Map<string, "uploading" | "downloading">();
   private readonly errors = new Map<string, string>();
-  private readonly pathCache = new Map<string, string>();
+  private readonly headerCache = new Map<string, RemoteMeta | null>();
   private readonly infoCache = new Map<string, ProjectInfo | null>();
   private readonly checkedRevs = new Set<string>();
   private readonly notifiedConflicts = new Set<string>();
@@ -105,6 +176,9 @@ export class SyncEngine implements vscode.Disposable {
   private refreshing?: Promise<void>;
   private refreshAgain = false;
   private refreshTimer?: NodeJS.Timeout;
+  loadedOnce = false;
+  offline = false;
+  lastChecked?: string;
   private readonly emitter = new vscode.EventEmitter<void>();
   readonly onDidChange = this.emitter.event;
 
@@ -136,6 +210,14 @@ export class SyncEngine implements vscode.Disposable {
     this.fire();
   }
 
+  get loading(): boolean {
+    return !!this.refreshing;
+  }
+
+  get activity(): Activity[] {
+    return this.ctx.globalState.get<Activity[]>(STATE_ACTIVITY, []);
+  }
+
   //Refresh
   refresh(): Promise<void> {
     if (this.refreshing) {
@@ -149,7 +231,9 @@ export class SyncEngine implements vscode.Disposable {
       } while (this.refreshAgain);
     })().finally(() => {
       this.refreshing = undefined;
+      this.fire();
     });
+    this.fire();
     return this.refreshing;
   }
 
@@ -161,6 +245,7 @@ export class SyncEngine implements vscode.Disposable {
   async checkRemote(): Promise<void> {
     if (this.session.state !== "unlocked") return;
     await this.session.verify();
+    this.infoCache.clear();
     await this.refresh();
     await this.handleRemoteChanges();
   }
@@ -171,20 +256,28 @@ export class SyncEngine implements vscode.Disposable {
       this.projects = [];
       this.cloud = [];
       this.byUri.clear();
+      this.loadedOnce = false;
       this.fire();
       return;
     }
     const config = settings();
     const untracked = new Set(this.ctx.workspaceState.get<string[]>(STATE_UNTRACKED, []));
-    const links = this.ctx.workspaceState.get<Record<string, string>>(STATE_LINKS, {});
+    const remote = await this.loadRemote(keys);
     const projects: Project[] = [];
 
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
-      const link = links[folder.uri.toString()];
-      const linkedId = link?.startsWith(LINK_ID) ? link.slice(LINK_ID.length) : undefined;
-      const identity = link && !linkedId ? link : await detectIdentity(folder);
-      const projectId = linkedId ?? deriveId(keys.idKey, "project", identity);
-      const project: Project = { folder, identity, projectId, name: folder.name, linked: !!link, files: [] };
+      const identity = await detectIdentity(folder);
+      const { projectId, matchedBy } = await this.resolve(folder, identity, keys, remote);
+      const project: Project = {
+        folder,
+        identity,
+        projectId,
+        name: folder.name,
+        driveName: remote?.infos.get(projectId)?.name,
+        matchedBy,
+        linked: matchedBy === "link" || matchedBy === "alias",
+        files: [],
+      };
       for (const uri of await discover(folder, config.include, config.exclude)) {
         const key = uri.toString();
         const previous = this.byUri.get(key);
@@ -206,7 +299,7 @@ export class SyncEngine implements vscode.Disposable {
         });
       }
       try {
-        project.folderId = await this.store.findProjectFolder(projectId);
+        project.folderId = remote ? remote.folders.get(projectId) : await this.store.findProjectFolder(projectId);
         if (project.folderId) await this.attachRemote(project, keys);
         else for (const file of project.files) file.remote = undefined;
       } catch (error) {
@@ -219,12 +312,71 @@ export class SyncEngine implements vscode.Disposable {
     this.byUri = new Map(projects.flatMap((project) => project.files.map((file) => [file.key, file] as const)));
     this.fire();
     void this.checkGitignore();
-    try {
-      await this.loadCloud(new Set(projects.map((project) => project.projectId)), keys);
-    } catch (error) {
-      if (!this.handleAccessError(error)) this.log.warn(`Couldn't list other projects: ${errorMessage(error)}`);
+    if (remote) {
+      try {
+        await this.loadCloud(remote, new Set(projects.map((project) => project.projectId)));
+        this.lastChecked = new Date().toISOString();
+        this.loadedOnce = true;
+        this.fire();
+        await this.findSuggestions(keys);
+      } catch (error) {
+        if (!this.handleAccessError(error)) this.log.warn(`Couldn't list other projects: ${errorMessage(error)}`);
+      }
     }
+    this.loadedOnce = true;
     this.fire();
+  }
+
+  private async loadRemote(keys: VaultKeys): Promise<RemoteIndex | undefined> {
+    try {
+      const projects = await this.store.listProjects();
+      const infos = new Map<string, ProjectInfo | null>();
+      for (const project of projects) infos.set(project.projectId, await this.projectInfo(project, keys));
+      this.offline = false;
+      return { projects, infos, folders: new Map(projects.map((project) => [project.projectId, project.folderId])) };
+    } catch (error) {
+      if (!this.handleAccessError(error)) {
+        this.offline = error instanceof NetworkError;
+        this.log.warn(`Couldn't list projects in Google Drive: ${errorMessage(error)}`);
+      }
+      return undefined;
+    }
+  }
+
+  //Saved link, then the identity's own project, then a project that lists the identity as an alias
+  private async resolve(folder: vscode.WorkspaceFolder, identity: string, keys: VaultKeys, remote?: RemoteIndex): Promise<{ projectId: string; matchedBy: MatchKind }> {
+    const key = folder.uri.toString();
+    const linked = this.ctx.globalState.get<Record<string, string>>(STATE_PROJECT_LINKS, {})[key];
+    if (linked) {
+      if (!remote || remote.folders.has(linked)) return { projectId: linked, matchedBy: "link" };
+      await this.saveProjectLink(key, undefined);
+    }
+    const legacy = this.ctx.workspaceState.get<Record<string, string>>(STATE_LINKS, {})[key];
+    if (legacy) {
+      return { projectId: legacy.startsWith(LINK_ID) ? legacy.slice(LINK_ID.length) : deriveId(keys.idKey, "project", legacy), matchedBy: "link" };
+    }
+    const derived = deriveId(keys.idKey, "project", identity);
+    if (!remote || remote.folders.has(derived)) return { projectId: derived, matchedBy: identity.startsWith("folder:") ? "folder" : "remote" };
+    for (const [projectId, info] of remote.infos) {
+      if (!info || (info.identity !== identity && !info.aliases?.includes(identity))) continue;
+      await this.saveProjectLink(key, projectId);
+      return { projectId, matchedBy: "alias" };
+    }
+    return { projectId: derived, matchedBy: "new" };
+  }
+
+  private async saveProjectLink(folderKey: string, projectId: string | undefined): Promise<void> {
+    const links = { ...this.ctx.globalState.get<Record<string, string>>(STATE_PROJECT_LINKS, {}) };
+    if (projectId) links[folderKey] = projectId;
+    else delete links[folderKey];
+    await this.ctx.globalState.update(STATE_PROJECT_LINKS, links);
+  }
+
+  private async dropLegacyLink(folder: vscode.WorkspaceFolder): Promise<void> {
+    const links = { ...this.ctx.workspaceState.get<Record<string, string>>(STATE_LINKS, {}) };
+    if (!(folder.uri.toString() in links)) return;
+    delete links[folder.uri.toString()];
+    await this.ctx.workspaceState.update(STATE_LINKS, links);
   }
 
   private async attachRemote(project: Project, keys: VaultKeys): Promise<void> {
@@ -267,7 +419,8 @@ export class SyncEngine implements vscode.Disposable {
       if (this.checkedRevs.has(checkKey)) continue;
       this.checkedRevs.add(checkKey);
       try {
-        const { content } = await this.openRemote(file.projectId, file.fileId, remote.driveId, keys);
+        const { header, content } = await this.openRemote(file.projectId, file.fileId, remote.driveId, keys);
+        this.remember(remote, header, sha256Hex(content));
         if (sha256Hex(content) === file.localHash) await this.markSynced(file, file.localHash, remote);
       } catch (error) {
         this.log.warn(`Couldn't compare ${file.relPath} with the cloud copy: ${errorMessage(error)}`);
@@ -276,18 +429,25 @@ export class SyncEngine implements vscode.Disposable {
   }
 
   private async remotePath(projectId: string, remote: RemoteFile, keys: VaultKeys): Promise<string | undefined> {
-    const cacheKey = `${remote.driveId}@${remote.rev}`;
-    const cached = this.pathCache.get(cacheKey);
-    if (cached !== undefined) return cached || undefined;
+    return (await this.remoteMeta(projectId, remote, keys))?.path;
+  }
+
+  private async remoteMeta(projectId: string, remote: RemoteFile, keys: VaultKeys): Promise<RemoteMeta | undefined> {
+    const cached = this.headerCache.get(revKey(remote));
+    if (cached !== undefined) return cached ?? undefined;
     try {
-      const { header } = await this.openRemote(projectId, remote.fileId, remote.driveId, keys);
-      const safe = isSafeRelativePath(header.path) ? header.path : "";
-      this.pathCache.set(cacheKey, safe);
-      return safe || undefined;
+      const { header, content } = await this.openRemote(projectId, remote.fileId, remote.driveId, keys);
+      return this.remember(remote, header, sha256Hex(content));
     } catch (error) {
       this.log.warn(`Couldn't read a backup in Google Drive: ${errorMessage(error)}`);
       return undefined;
     }
+  }
+
+  private remember(remote: RemoteFile, header: FileHeader, hash: string): RemoteMeta | undefined {
+    const meta = isSafeRelativePath(header.path) ? { path: header.path, device: header.device, hash } : null;
+    this.headerCache.set(revKey(remote), meta);
+    return meta ?? undefined;
   }
 
   private async openRemote(projectId: string, fileId: string, driveId: string, keys: VaultKeys, revisionId?: string) {
@@ -296,16 +456,69 @@ export class SyncEngine implements vscode.Disposable {
   }
 
   //Cloud Projects
-  private async loadCloud(exclude: Set<string>, keys: VaultKeys): Promise<void> {
+  private async loadCloud(remote: RemoteIndex, exclude: Set<string>): Promise<void> {
     const cloud: CloudProject[] = [];
-    for (const remote of await this.store.listProjects()) {
-      if (exclude.has(remote.projectId)) continue;
-      const files = await this.store.listFiles(remote.folderId);
+    for (const project of remote.projects) {
+      if (exclude.has(project.projectId)) continue;
+      const files = await this.store.listFiles(project.folderId);
       if (!files.length) continue;
-      const info = await this.projectInfo(remote, keys);
-      cloud.push({ ...remote, name: info?.name ?? "Unnamed project", identity: info?.identity ?? "", fileCount: files.length });
+      const info = remote.infos.get(project.projectId);
+      cloud.push({
+        ...project,
+        name: info?.name ?? "Unnamed project",
+        identity: info?.identity ?? "",
+        aliases: info?.aliases ?? [],
+        fileCount: files.length,
+        updatedAt: files.map((file) => file.modifiedTime).sort().pop(),
+        duplicate: false,
+      });
     }
+    const counts = new Map<string, number>();
+    for (const project of cloud) counts.set(project.name.toLowerCase(), (counts.get(project.name.toLowerCase()) ?? 0) + 1);
+    for (const project of cloud) project.duplicate = (counts.get(project.name.toLowerCase()) ?? 0) > 1;
     this.cloud = cloud.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  //A folder with no backups whose .env files look like a Drive project: usually a renamed or moved folder
+  private async findSuggestions(keys: VaultKeys): Promise<void> {
+    const dismissed = new Set(this.ctx.workspaceState.get<string[]>(STATE_DISMISSED, []));
+    for (const project of this.projects) {
+      project.suggestion = undefined;
+      if (project.matchedBy !== "new") continue;
+      const local = project.files.filter((file) => file.exists);
+      if (!local.length) continue;
+      const hashes = new Set(local.map((file) => file.localHash));
+      let best: (Suggestion & { identical: number }) | undefined;
+      for (const cloud of this.cloud) {
+        if (cloud.fileCount > MAX_SUGGEST_FILES || dismissed.has(`${project.folder.uri.toString()}|${cloud.projectId}`)) continue;
+        const files: CloudFile[] = [];
+        for (const remote of await this.store.listFiles(cloud.folderId)) {
+          const meta = await this.remoteMeta(cloud.projectId, remote, keys);
+          if (meta) files.push({ path: meta.path, remote, hash: meta.hash });
+        }
+        const score = pathScore(
+          local.map((file) => file.relPath),
+          files.map((file) => file.path),
+        );
+        const identical = files.filter((file) => file.hash && hashes.has(file.hash)).length;
+        const similarName = similarNames(project.name, cloud.name) || cloud.aliases.some((alias) => similarNames(project.name, alias.replace(/^folder:/, "")));
+        if (!isLikelySameProject({ score, identical, similarName })) continue;
+        if (!best || identical > best.identical || (identical === best.identical && score.matched > best.matched)) {
+          best = { projectId: cloud.projectId, name: cloud.name, matched: score.matched, total: score.total, identical };
+        }
+      }
+      if (best) project.suggestion = { projectId: best.projectId, name: best.name, matched: best.matched, total: best.total };
+    }
+    this.fire();
+  }
+
+  async dismissSuggestion(folder: vscode.WorkspaceFolder, projectId: string): Promise<void> {
+    const dismissed = new Set(this.ctx.workspaceState.get<string[]>(STATE_DISMISSED, []));
+    dismissed.add(`${folder.uri.toString()}|${projectId}`);
+    await this.ctx.workspaceState.update(STATE_DISMISSED, [...dismissed]);
+    const project = this.projectFor(folder);
+    if (project) project.suggestion = undefined;
+    this.fire();
   }
 
   private async projectInfo(remote: RemoteProject, keys: VaultKeys): Promise<ProjectInfo | null> {
@@ -326,8 +539,8 @@ export class SyncEngine implements vscode.Disposable {
     const keys = this.requireKeys();
     const files: CloudFile[] = [];
     for (const remote of await this.store.listFiles(cloud.folderId)) {
-      const path = await this.remotePath(cloud.projectId, remote, keys);
-      if (path) files.push({ path, remote });
+      const meta = await this.remoteMeta(cloud.projectId, remote, keys);
+      if (meta) files.push({ path: meta.path, remote, hash: meta.hash, device: meta.device });
     }
     return files.sort((a, b) => a.path.localeCompare(b.path));
   }
@@ -384,7 +597,9 @@ export class SyncEngine implements vscode.Disposable {
       const header: FileHeader = { v: 1, path: file.relPath, device: os.hostname(), savedAt: new Date().toISOString() };
       const blob = sealFile(keys.encKey, fileAad(file.projectId, file.fileId), header, content);
       const uploaded = await this.store.uploadFile(folderId, file.fileId, blob, current?.driveId);
+      this.remember(uploaded, header, localHash);
       await this.markSynced(file, localHash, uploaded);
+      void this.note("push", `Backed up ${file.relPath}`, project.name);
       return true;
     } catch (error) {
       this.fail(file, error, "push", opts.quiet);
@@ -412,8 +627,9 @@ export class SyncEngine implements vscode.Disposable {
         if (!opts.quiet) void vscode.window.showInformationMessage(`There's no cloud copy of ${file.relPath} yet.`);
         return false;
       }
-      const { content } = await this.openRemote(file.projectId, file.fileId, current.driveId, keys);
+      const { header, content } = await this.openRemote(file.projectId, file.fileId, current.driveId, keys);
       const cloudHash = sha256Hex(content);
+      this.remember(current, header, cloudHash);
       const local = await readLocal(uri);
       if (local) {
         const localHash = sha256Hex(local);
@@ -433,6 +649,7 @@ export class SyncEngine implements vscode.Disposable {
       file.exists = true;
       file.localHash = cloudHash;
       await this.markSynced(file, cloudHash, current);
+      void this.note("pull", `Pulled ${file.relPath}`, project.name, header.device);
       return true;
     } catch (error) {
       this.fail(file, error, "pull", opts.quiet);
@@ -487,29 +704,104 @@ export class SyncEngine implements vscode.Disposable {
     for (const write of chosen) await writeLocal(write.uri, write.content);
 
     const folder = vscode.workspace.getWorkspaceFolder(target);
-    if (folder && folder.uri.toString() === target.toString()) await this.saveLink(folder, cloud);
+    if (folder && folder.uri.toString() === target.toString()) await this.attach(folder, await detectIdentity(folder), cloud, keys, false);
     await this.refresh();
     return chosen.length;
   }
 
   //Linking
-  async linkFolder(folder: vscode.WorkspaceFolder, cloud: CloudProject): Promise<number> {
-    await this.saveLink(folder, cloud);
+  async planLink(folder: vscode.WorkspaceFolder, projectId: string): Promise<LinkPlan> {
+    const cloud = this.cloudProject(projectId);
+    const files = await this.cloudFiles(cloud);
+    const dirs = parentDirs(files.map((file) => file.path));
+    const existing = new Set<string>();
+    for (const dir of dirs) if (await isDirectory(joinRelative(folder.uri, dir))) existing.add(dir);
+    const rows: LinkPlan["files"] = [];
+    for (const file of files) {
+      const local = await readLocal(joinRelative(folder.uri, file.path));
+      const dir = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "";
+      const state: LinkFileState = local ? (sha256Hex(local) === file.hash ? "same" : "differs") : !dir || existing.has(dir) ? "new" : "noFolder";
+      rows.push({ path: file.path, state });
+    }
+    const current = this.projectFor(folder);
+    const cloudPaths = new Set(files.map((file) => file.path));
+    return {
+      projectId,
+      name: cloud.name,
+      folder: folder.uri.toString(),
+      folderName: folder.name,
+      files: rows,
+      folders: { total: dirs.length, existing: existing.size },
+      extra: current?.files.filter((file) => file.exists && !cloudPaths.has(file.relPath)).length ?? 0,
+      ownBackups: current?.folderId && current.projectId !== projectId ? current.files.filter((file) => file.remote).length : 0,
+    };
+  }
+
+  //Point a folder at a Drive project, remember it as an alias there, then pull or keep each file as chosen
+  async linkProject(folder: vscode.WorkspaceFolder, projectId: string, choices: LinkChoices): Promise<BatchResult> {
+    const keys = this.requireKeys();
+    const cloud = this.cloudProject(projectId);
+    await this.attach(folder, await detectIdentity(folder), cloud, keys, choices.rename);
     await this.refresh();
-    return this.files.filter((file) => file.status === "missingLocal" && inFolder(file, folder)).length;
+    const pull = new Set(choices.pull);
+    const keep = new Set(choices.keep);
+    const targets = this.files.filter((file) => inFolder(file, folder) && file.projectId === projectId && (pull.has(file.relPath) || keep.has(file.relPath)));
+    const result = await this.batch(targets, (file) =>
+      keep.has(file.relPath) ? this.push(file.uri, { force: true, quiet: true }) : this.pull(file.uri, { force: true, quiet: true }),
+    );
+    void this.note("link", `Linked ${folder.name} to ${cloud.name}`, folder.name);
+    if (settings().autoPush) await this.pushAll(folder);
+    return result;
   }
 
   async unlinkFolder(folder: vscode.WorkspaceFolder): Promise<void> {
-    const links = { ...this.ctx.workspaceState.get<Record<string, string>>(STATE_LINKS, {}) };
-    delete links[folder.uri.toString()];
-    await this.ctx.workspaceState.update(STATE_LINKS, links);
+    const keys = this.requireKeys();
+    const project = this.projectFor(folder);
+    await this.saveProjectLink(folder.uri.toString(), undefined);
+    await this.dropLegacyLink(folder);
+    if (project?.folderId) {
+      const remote = { projectId: project.projectId, folderId: project.folderId };
+      const info = await this.projectInfo(remote, keys);
+      if (info?.aliases?.includes(project.identity)) {
+        await this.saveInfo(remote, { ...info, aliases: info.aliases.filter((alias) => alias !== project.identity) }, keys);
+      }
+    }
     await this.refresh();
   }
 
-  private async saveLink(folder: vscode.WorkspaceFolder, cloud: CloudProject): Promise<void> {
-    const links = this.ctx.workspaceState.get<Record<string, string>>(STATE_LINKS, {});
-    const value = cloud.identity || `${LINK_ID}${cloud.projectId}`;
-    await this.ctx.workspaceState.update(STATE_LINKS, { ...links, [folder.uri.toString()]: value });
+  async renameProject(projectId: string, name: string): Promise<void> {
+    const keys = this.requireKeys();
+    const folderId = await this.store.findProjectFolder(projectId);
+    if (!folderId) throw new Error("This project has no backups in Google Drive yet. Back up a file first.");
+    const remote = { projectId, folderId };
+    const project = this.projects.find((item) => item.projectId === projectId);
+    const info = (await this.projectInfo(remote, keys)) ?? { v: 1, name, identity: project?.identity ?? "" };
+    await this.saveInfo(remote, { ...info, name }, keys);
+    void this.note("rename", `Renamed ${info.name} to ${name}`, name);
+    await this.refresh();
+  }
+
+  private async attach(folder: vscode.WorkspaceFolder, identity: string, cloud: CloudProject, keys: VaultKeys, rename: boolean): Promise<void> {
+    const info: ProjectInfo = (await this.projectInfo(cloud, keys)) ?? { v: 1, name: cloud.name, identity: cloud.identity };
+    const aliases = [...new Set([...(info.aliases ?? []), identity])].filter((alias) => alias && alias !== info.identity);
+    await this.saveInfo(cloud, { ...info, name: rename ? folder.name : info.name, aliases }, keys);
+    await this.saveProjectLink(folder.uri.toString(), cloud.projectId);
+    await this.dropLegacyLink(folder);
+  }
+
+  private async saveInfo(remote: RemoteProject, info: ProjectInfo, keys: VaultKeys): Promise<void> {
+    await this.store.saveInfo(remote.folderId, sealJson(keys.encKey, infoAad(remote.projectId), info));
+    this.infoCache.set(remote.folderId, info);
+  }
+
+  private cloudProject(projectId: string): CloudProject {
+    const cloud = this.cloud.find((project) => project.projectId === projectId);
+    if (!cloud) throw new Error("That project is no longer in Google Drive. Refresh and try again.");
+    return cloud;
+  }
+
+  projectFor(folder: vscode.WorkspaceFolder): Project | undefined {
+    return this.projects.find((project) => project.folder.uri.toString() === folder.uri.toString());
   }
 
   async deleteCloudProject(cloud: CloudProject): Promise<void> {
@@ -517,7 +809,30 @@ export class SyncEngine implements vscode.Disposable {
     await this.store.deleteFile(cloud.folderId);
     this.store.reset();
     this.infoCache.delete(cloud.folderId);
+    void this.note("delete", `Deleted ${cloud.name} from Google Drive`, cloud.name);
     await this.refresh();
+  }
+
+  //Detail
+  async fileDetail(uri: vscode.Uri): Promise<FileDetail> {
+    const keys = this.requireKeys();
+    const file = this.fileFor(uri);
+    if (!file) throw new Error("Hush isn't backing up this file.");
+    const local = file.exists ? await readLocal(uri) : undefined;
+    let cloud: { header: FileHeader; content: Buffer } | undefined;
+    let revisions: DriveRevision[] = [];
+    if (file.remote) {
+      cloud = await this.openRemote(file.projectId, file.fileId, file.remote.driveId, keys);
+      this.remember(file.remote, cloud.header, sha256Hex(cloud.content));
+      revisions = await this.store.revisions(file.remote.driveId);
+    }
+    return {
+      keys: diffKeys(local ? envKeys(local.toString("utf8")) : undefined, cloud ? envKeys(cloud.content.toString("utf8")) : undefined),
+      size: local?.length ?? cloud?.content.length ?? 0,
+      remoteDevice: cloud?.header.device,
+      remoteSavedAt: cloud?.header.savedAt,
+      revisions: revisions.map((revision) => ({ id: revision.id, modifiedTime: revision.modifiedTime, keepForever: !!revision.keepForever })),
+    };
   }
 
   //History
@@ -538,6 +853,7 @@ export class SyncEngine implements vscode.Disposable {
     await this.store.keepRevision(current.driveId, revisionId).catch(() => undefined);
     await writeLocal(uri, content);
     file.exists = true;
+    void this.note("restore", `Restored an older ${file.relPath}`, file.folder.name);
     return this.push(uri, { force: true });
   }
 
@@ -611,6 +927,7 @@ export class SyncEngine implements vscode.Disposable {
       if (file.exists) keepLocal.push([file.uri, false]);
     }
     await this.ctx.workspaceState.update(STATE_RECORDS, records);
+    if (deleted) void this.note("delete", `Deleted ${plural(deleted, "backup")}`, uris.length ? (this.fileFor(uris[0])?.folder.name ?? "") : "");
     if (keepLocal.length) await this.setTracked(keepLocal);
     else await this.refresh();
     return deleted;
@@ -674,6 +991,7 @@ export class SyncEngine implements vscode.Disposable {
   private raiseConflict(file: EnvFile): void {
     if (this.notifiedConflicts.has(file.key)) return;
     this.notifiedConflicts.add(file.key);
+    void this.note("conflict", `${file.relPath} changed here and in the cloud`, file.folder.name);
     void vscode.window
       .showWarningMessage(`${file.relPath} changed on this device and in the cloud. Auto-backup is paused for this file.`, "Compare", "Keep this device", "Use cloud")
       .then((choice) => {
@@ -691,9 +1009,14 @@ export class SyncEngine implements vscode.Disposable {
 
   async clearRecords(): Promise<void> {
     this.checkedRevs.clear();
-    this.pathCache.clear();
+    this.headerCache.clear();
     this.infoCache.clear();
     await this.ctx.workspaceState.update(STATE_RECORDS, undefined);
+  }
+
+  private async note(kind: Activity["kind"], text: string, project: string, device = os.hostname()): Promise<void> {
+    const next: Activity[] = [{ at: new Date().toISOString(), kind, text, project, device }, ...this.activity].slice(0, MAX_ACTIVITY);
+    await this.ctx.globalState.update(STATE_ACTIVITY, next);
   }
 
   private async markSynced(file: EnvFile, localHash: string, remote: RemoteFile): Promise<void> {
@@ -728,6 +1051,7 @@ export class SyncEngine implements vscode.Disposable {
       file.syncedAt = record?.syncedAt;
       file.error = this.errors.get(file.key);
       file.status = this.statusOf(file, record);
+      file.remoteDevice = file.remote ? this.headerCache.get(revKey(file.remote))?.device : undefined;
     }
     void vscode.commands.executeCommand("setContext", "hush.hasFiles", this.files.length > 0);
     this.emitter.fire();
@@ -773,6 +1097,10 @@ export class SyncEngine implements vscode.Disposable {
     void this.session.lostAccess(error.message);
     return true;
   }
+}
+
+function revKey(remote: RemoteFile): string {
+  return `${remote.driveId}@${remote.rev}`;
 }
 
 function inFolder(file: EnvFile, folder?: vscode.WorkspaceFolder): boolean {

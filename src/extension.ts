@@ -11,9 +11,8 @@ import { HushCodeLens } from "./ui/codelens";
 import { CloudContentProvider } from "./ui/conflict";
 import { HushDecorations } from "./ui/decorations";
 import { EnvEditorProvider } from "./ui/envEditor";
-import { SetupPanel } from "./ui/setupPanel";
 import { HushStatusBar } from "./ui/statusbar";
-import { registerTrees } from "./ui/tree";
+import { Sidebar } from "./ui/sidebar";
 import { basename } from "./util";
 
 const REMOTE_CHECK_INTERVAL = 10 * 60_000;
@@ -28,14 +27,15 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
   ctx.subscriptions.push(log, session, engine);
 
   //Interface
-  registerCommands(ctx, session, engine, log);
+  const sidebar = new Sidebar(ctx, session, engine);
+  ctx.subscriptions.push(sidebar);
+  registerCommands(ctx, session, engine, sidebar, log);
   ctx.subscriptions.push(
     vscode.window.registerFileDecorationProvider(new HushDecorations(engine)),
     vscode.languages.registerCodeLensProvider({ pattern: ENV_GLOB }, new HushCodeLens(engine, session)),
     vscode.workspace.registerTextDocumentContentProvider(SCHEME, new CloudContentProvider(engine)),
     new HushStatusBar(engine, session),
     EnvEditorProvider.register(ctx, engine, session),
-    ...registerTrees(engine, session),
   );
 
   //Editor Context
@@ -92,7 +92,7 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
 
   if (!ctx.globalState.get<boolean>(STATE_ONBOARDED)) {
     await ctx.globalState.update(STATE_ONBOARDED, true);
-    if (session.state !== "unlocked") SetupPanel.show(ctx, session, engine);
+    if (session.state !== "unlocked") await sidebar.show();
   }
 }
 

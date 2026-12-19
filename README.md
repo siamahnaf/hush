@@ -20,7 +20,7 @@
 
 ## Getting started
 
-1. Install Hush. The setup tab opens.
+1. Install Hush. Setup opens in the Hush sidebar.
 2. Click **Continue in browser** and allow access to Google Drive.
 3. Create a passphrase and save it in a password manager.
 4. Choose which `.env` files to back up.
@@ -31,9 +31,17 @@ You can reopen setup from the cloud button on any `.env` file, the Hush sidebar 
 
 - **Status line above line 1** of each `.env` file: backup status plus Push, Pull, Compare and History.
 - **Cloud button** in the editor title bar: all actions for the current file.
-- **Hush sidebar** in the activity bar: every `.env` file in the workspace, other projects in your Drive, and your account.
+- **Hush sidebar** in the activity bar:
+  - **Workspace**: a tile for every `.env` file with its backup state, plus Push all and Pull all.
+  - **Drive**: every other project in your Drive, ready to restore or link to the open folder.
+  - **Activity**: recent backups, pulls and conflicts.
+  - Click a file for its keys (values stay hidden), how it compares with Drive, and its version history.
 - **Status bar**: how many files are backed up, waiting or in conflict.
 - **Explorer badges**: ✓ backed up, ↑ waiting to upload, ↓ newer in the cloud, ! conflict.
+
+## Renamed or moved folders
+
+Each project in Drive remembers every folder name and git remote it has been linked to. Rename a folder, or open it on another computer under a new name, and Hush still finds its backups. If a folder with no backups looks like a project in your Drive, Hush asks whether to link them. Linking shows a map of the folder first: which files are new, which are identical and which differ. Nothing is written until you confirm.
 
 ## How encryption works
 

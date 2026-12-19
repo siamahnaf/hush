@@ -54,6 +54,14 @@ export async function readLocal(uri: vscode.Uri): Promise<Buffer | undefined> {
   }
 }
 
+export async function isDirectory(uri: vscode.Uri): Promise<boolean> {
+  try {
+    return (await vscode.workspace.fs.stat(uri)).type === vscode.FileType.Directory;
+  } catch {
+    return false;
+  }
+}
+
 export async function writeLocal(uri: vscode.Uri, content: Uint8Array): Promise<void> {
   await vscode.workspace.fs.createDirectory(parentOf(uri));
   await vscode.workspace.fs.writeFile(uri, content);

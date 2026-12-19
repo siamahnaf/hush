@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.0
+
+- The Hush sidebar is now one visual view with Workspace, Drive and Activity tabs, replacing the three tree views.
+- Setup and unlocking happen right in the sidebar instead of an editor tab.
+- Click a file to see its keys (values stay hidden), how it compares with Drive, and its version history with restore.
+- Linking a Drive project to a folder checks the folder structure first and shows what will be pulled, kept or skipped. Linked nested `.env` files are pulled to their own folders, and the project can be renamed in Drive to match the folder.
+- Renamed or moved folders keep their backups: projects remember earlier names and remotes, and links now survive opening the folder from another workspace.
+- Hush suggests the right Drive project when a folder with no backups matches one.
+- Loading and refresh progress show in the sidebar, along with an offline notice.
+- Projects with the same name in Drive are marked.
+- Fixed: setup said no .env files were found while the workspace was still being scanned.
+- Fixed: the Done button in setup stopped backing up your files instead of closing setup.
+
 ## 1.0.5
 
 - The .env editor opens in the Raw view by default.

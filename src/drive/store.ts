@@ -85,6 +85,12 @@ export class HushStore {
     await this.drive.createFile("project.hush", folderId, { [ROLE]: "info" }, blob);
   }
 
+  async saveInfo(folderId: string, blob: Buffer): Promise<void> {
+    const existing = await this.findInfo(folderId);
+    if (existing) await this.drive.updateFile(existing.id, blob);
+    else await this.writeInfo(folderId, blob);
+  }
+
   //Files
   async listFiles(folderId: string): Promise<RemoteFile[]> {
     const files = await this.drive.list(`'${folderId}' in parents and ${prop(ROLE, "file")} and trashed=false`);

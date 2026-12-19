@@ -6,13 +6,13 @@ import { showFileMenu } from "./ui/actions";
 import { ENV_EDITOR } from "./ui/envEditor";
 import { closeCompare, compare, parseCloudUri } from "./ui/conflict";
 import { showHistory } from "./ui/history";
-import { MIN_PASSPHRASE, SetupPanel } from "./ui/setupPanel";
+import { MIN_PASSPHRASE, Sidebar } from "./ui/sidebar";
 import { errorMessage, plural } from "./util";
 
 const MENU_VARIANTS = ["synced", "pending", "busy", "remote", "conflict", "error", "none", "setup"];
 const RESET_PHRASE = "delete my backups";
 
-export function registerCommands(ctx: vscode.ExtensionContext, session: Session, engine: SyncEngine, log: vscode.LogOutputChannel): void {
+export function registerCommands(ctx: vscode.ExtensionContext, session: Session, engine: SyncEngine, sidebar: Sidebar, log: vscode.LogOutputChannel): void {
   const register = (id: string, run: (arg?: unknown, selected?: unknown) => unknown) => {
     ctx.subscriptions.push(
       vscode.commands.registerCommand(id, async (arg?: unknown, selected?: unknown) => {
@@ -26,7 +26,7 @@ export function registerCommands(ctx: vscode.ExtensionContext, session: Session,
       }),
     );
   };
-  const setup = () => SetupPanel.show(ctx, session, engine);
+  const setup = () => sidebar.show();
 
   //General
   register("hush.setup", setup);
@@ -147,52 +147,12 @@ export function registerCommands(ctx: vscode.ExtensionContext, session: Session,
     if (choice === "Open folder") await vscode.commands.executeCommand("vscode.openFolder", target, { forceNewWindow: true });
   });
 
-  register("hush.cloud.link", async (arg) => {
-    const cloud = (arg as { cloud?: CloudProject } | undefined)?.cloud;
-    if (!cloud) return;
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    if (!folders.length) throw new Error("Open the renamed project folder first, then link it.");
-    const folder =
-      folders.length === 1
-        ? folders[0]
-        : (
-            await vscode.window.showQuickPick(
-              folders.map((item) => ({ label: `$(root-folder) ${item.name}`, folder: item })),
-              { title: `Link ${cloud.name}`, placeHolder: "Which folder should use these backups?" },
-            )
-          )?.folder;
-    if (!folder) return;
-    const current = engine.projects.find((project) => project.folder.uri.toString() === folder.uri.toString());
-    const ownBackups = current?.files.filter((file) => file.remote).length ?? 0;
-    const confirm = await vscode.window.showInformationMessage(
-      `Link ${folder.name} to the ${cloud.name} backups?`,
-      {
-        modal: true,
-        detail: [
-          `${folder.name} will use the ${plural(cloud.fileCount, "backup")} from ${cloud.name}. Files with the same paths are matched, and the rest show as "Not on this device" so you can pull them.`,
-          ownBackups ? `The ${plural(ownBackups, "backup")} ${folder.name} has now stay in Drive under Other Projects, where you can delete them.` : "",
-          "Nothing on this computer is changed until you pull.",
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
-      },
-      "Link folder",
-    );
-    if (!confirm) return;
-    const missing = await progress(`Linking ${folder.name}`, () => engine.linkFolder(folder, cloud));
-    const message = missing
-      ? `Linked ${folder.name} to ${cloud.name}. ${plural(missing, "file")} ready to pull.`
-      : `Linked ${folder.name} to ${cloud.name}. Everything is up to date.`;
-    const choice = await vscode.window.showInformationMessage(message, ...(missing ? ["Pull all"] : []));
-    if (choice === "Pull all") await vscode.commands.executeCommand("hush.project.pullAll", { project: { folder } });
-  });
-
   register("hush.project.unlink", async (arg) => {
     const folder = folderFromArg(arg);
     if (!folder) return;
     const confirm = await vscode.window.showWarningMessage(
       `Unlink ${folder.name}?`,
-      { modal: true, detail: `${folder.name} goes back to being matched by its git remote or folder name. The linked backups stay in Drive under Other Projects.` },
+      { modal: true, detail: `${folder.name} goes back to being matched by its git remote or folder name. The linked backups stay in Drive, listed under the Drive tab.` },
       "Unlink",
     );
     if (confirm) await engine.unlinkFolder(folder);
