@@ -62,12 +62,48 @@
       "hush": [
         {
           "type": "webview",
-          "id": "hush.sidebar",
-          "name": "Backups",
-          "icon": "media/hush.svg"
+          "id": "hush.setup",
+          "name": "Get Started",
+          "icon": "media/hush.svg",
+          "when": "hush.state != unlocked || hush.setupOpen"
+        },
+        {
+          "id": "hush.workspace",
+          "name": "This Workspace",
+          "icon": "media/hush.svg",
+          "when": "hush.state == unlocked && !hush.setupOpen"
+        },
+        {
+          "id": "hush.cloud",
+          "name": "Other Projects in Drive",
+          "icon": "media/view-cloud.svg",
+          "when": "hush.state == unlocked && !hush.setupOpen"
+        },
+        {
+          "id": "hush.account",
+          "name": "Account",
+          "icon": "media/view-account.svg",
+          "when": "hush.state == unlocked && !hush.setupOpen"
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "hush.workspace",
+        "contents": "Open a folder to back up its .env files.\n[Open Folder](command:workbench.action.files.openFolder)",
+        "when": "hush.state == unlocked && workbenchState == empty"
+      },
+      {
+        "view": "hush.workspace",
+        "contents": "No .env files found in this workspace. New .env files are backed up when you save them.\n[Scan again](command:hush.refresh)",
+        "when": "hush.state == unlocked && workbenchState != empty && hush.loaded && !hush.hasFiles"
+      },
+      {
+        "view": "hush.cloud",
+        "contents": "Projects you back up from other folders or computers show up here, ready to restore.",
+        "when": "hush.loaded"
+      }
+    ],
     "customEditors": [
       {
         "viewType": "hush.envEditor",
@@ -103,6 +139,12 @@
         "title": "Refresh",
         "category": "Hush",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "hush.refreshing",
+        "title": "Checking Google Drive…",
+        "category": "Hush",
+        "icon": "$(sync~spin)"
       },
       {
         "command": "hush.learnMore",
@@ -216,7 +258,10 @@
         "command": "hush.file.deleteBackup",
         "title": "Delete Backup…",
         "category": "Hush",
-        "icon": "$(trash)"
+        "icon": {
+          "light": "media/trash-light.svg",
+          "dark": "media/trash-dark.svg"
+        }
       },
       {
         "command": "hush.project.pushAll",
@@ -237,10 +282,19 @@
         "icon": "$(cloud-download)"
       },
       {
+        "command": "hush.cloud.link",
+        "title": "Link to This Folder…",
+        "category": "Hush",
+        "icon": "$(link)"
+      },
+      {
         "command": "hush.cloud.delete",
         "title": "Delete Project from Drive…",
         "category": "Hush",
-        "icon": "$(trash)"
+        "icon": {
+          "light": "media/trash-light.svg",
+          "dark": "media/trash-dark.svg"
+        }
       },
       {
         "command": "hush.project.unlink",
@@ -293,6 +347,36 @@
         "title": "Delete Vault…",
         "category": "Hush",
         "icon": "$(trash)"
+      },
+      {
+        "command": "hush.suggestion.link",
+        "title": "Review and Link…",
+        "category": "Hush",
+        "icon": "$(link)"
+      },
+      {
+        "command": "hush.suggestion.dismiss",
+        "title": "Not This Project",
+        "category": "Hush",
+        "icon": "$(close)"
+      },
+      {
+        "command": "hush.project.rename",
+        "title": "Rename in Google Drive…",
+        "category": "Hush",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "hush.version.compare",
+        "title": "Compare with This Device",
+        "category": "Hush",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "hush.version.restore",
+        "title": "Restore This Version…",
+        "category": "Hush",
+        "icon": "$(discard)"
       }
     ],
     "menus": {
@@ -418,11 +502,39 @@
           "when": "hush.state == unlocked && hush.isEnvFile"
         },
         {
+          "command": "hush.cloud.link",
+          "when": "false"
+        },
+        {
           "command": "hush.cloud.delete",
           "when": "false"
         },
         {
           "command": "hush.project.unlink",
+          "when": "false"
+        },
+        {
+          "command": "hush.suggestion.link",
+          "when": "false"
+        },
+        {
+          "command": "hush.suggestion.dismiss",
+          "when": "false"
+        },
+        {
+          "command": "hush.project.rename",
+          "when": "false"
+        },
+        {
+          "command": "hush.version.compare",
+          "when": "false"
+        },
+        {
+          "command": "hush.version.restore",
+          "when": "false"
+        },
+        {
+          "command": "hush.refreshing",
           "when": "false"
         }
       ],
@@ -503,6 +615,210 @@
           "command": "hush.file.history",
           "when": "hush.state == unlocked && resourceFilename =~ /(^\\.env(\\..+)?$)|(\\.env$)/",
           "group": "7_hush@4"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "hush.project.pushAll",
+          "when": "view == hush.workspace && hush.state == unlocked",
+          "group": "navigation@1"
+        },
+        {
+          "command": "hush.project.pullAll",
+          "when": "view == hush.workspace && hush.state == unlocked",
+          "group": "navigation@2"
+        },
+        {
+          "command": "hush.refresh",
+          "when": "view == hush.workspace && hush.state == unlocked && !hush.loading",
+          "group": "navigation@3"
+        },
+        {
+          "command": "hush.refreshing",
+          "when": "view == hush.workspace && hush.state == unlocked && hush.loading",
+          "group": "navigation@3"
+        },
+        {
+          "command": "hush.refresh",
+          "when": "view == hush.cloud && !hush.loading",
+          "group": "navigation@1"
+        },
+        {
+          "command": "hush.refreshing",
+          "when": "view == hush.cloud && hush.loading",
+          "group": "navigation@1"
+        },
+        {
+          "command": "hush.openSettings",
+          "when": "view == hush.account",
+          "group": "navigation@1"
+        },
+        {
+          "command": "hush.account.disconnect",
+          "when": "view == hush.account && hush.state != disconnected",
+          "group": "8_account@1"
+        },
+        {
+          "command": "hush.account.resetVault",
+          "when": "view == hush.account && hush.state != disconnected",
+          "group": "9_danger@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "hush.file.push",
+          "when": "view == hush.workspace && viewItem =~ /^file\\.(synced|pending|error)$/",
+          "group": "inline@1"
+        },
+        {
+          "command": "hush.file.pull",
+          "when": "view == hush.workspace && viewItem =~ /^file\\.(synced|remoteNewer)$/",
+          "group": "inline@2"
+        },
+        {
+          "command": "hush.file.restore",
+          "when": "view == hush.workspace && viewItem == file.missingLocal",
+          "group": "inline@1"
+        },
+        {
+          "command": "hush.file.compare",
+          "when": "view == hush.workspace && viewItem == file.conflict",
+          "group": "inline@1"
+        },
+        {
+          "command": "hush.file.track",
+          "when": "view == hush.workspace && viewItem == file.untracked",
+          "group": "inline@1"
+        },
+        {
+          "command": "hush.file.compare",
+          "when": "view == hush.workspace && viewItem =~ /^file\\.(synced|pending|remoteNewer|conflict)$/",
+          "group": "1_actions@1"
+        },
+        {
+          "command": "hush.file.history",
+          "when": "view == hush.workspace && viewItem =~ /^file\\.(synced|pending|remoteNewer|conflict|missingLocal)$/",
+          "group": "1_actions@2"
+        },
+        {
+          "command": "hush.conflict.keepLocal",
+          "when": "view == hush.workspace && viewItem == file.conflict",
+          "group": "1_actions@3"
+        },
+        {
+          "command": "hush.conflict.useCloud",
+          "when": "view == hush.workspace && viewItem == file.conflict",
+          "group": "1_actions@4"
+        },
+        {
+          "command": "hush.file.untrack",
+          "when": "view == hush.workspace && viewItem =~ /^file\\.(synced|pending|remoteNewer|error|conflict)$/",
+          "group": "2_tracking@1"
+        },
+        {
+          "command": "hush.file.track",
+          "when": "view == hush.workspace && viewItem == file.untracked",
+          "group": "2_tracking@1"
+        },
+        {
+          "command": "hush.gitignore.add",
+          "when": "view == hush.workspace && viewItem =~ /^file\\./",
+          "group": "3_git@1"
+        },
+        {
+          "command": "hush.project.pushAll",
+          "when": "view == hush.workspace && viewItem =~ /^project/",
+          "group": "inline@1"
+        },
+        {
+          "command": "hush.cloud.restore",
+          "when": "view == hush.cloud && viewItem == cloudProject",
+          "group": "inline@1"
+        },
+        {
+          "command": "hush.file.deleteBackup",
+          "when": "view == hush.workspace && viewItem =~ /^file\\.(synced|remoteNewer|conflict|missingLocal)$/",
+          "group": "inline@9"
+        },
+        {
+          "command": "hush.file.deleteBackup",
+          "when": "view == hush.workspace && viewItem =~ /^file\\.(synced|remoteNewer|conflict|missingLocal|error|untracked)$/",
+          "group": "9_danger@1"
+        },
+        {
+          "command": "hush.cloud.link",
+          "when": "view == hush.cloud && viewItem == cloudProject",
+          "group": "inline@2"
+        },
+        {
+          "command": "hush.cloud.link",
+          "when": "view == hush.cloud && viewItem == cloudProject",
+          "group": "1_actions@1"
+        },
+        {
+          "command": "hush.cloud.restore",
+          "when": "view == hush.cloud && viewItem == cloudProject",
+          "group": "1_actions@2"
+        },
+        {
+          "command": "hush.cloud.delete",
+          "when": "view == hush.cloud && viewItem == cloudProject",
+          "group": "inline@3"
+        },
+        {
+          "command": "hush.cloud.delete",
+          "when": "view == hush.cloud && viewItem == cloudProject",
+          "group": "9_danger@1"
+        },
+        {
+          "command": "hush.project.pullAll",
+          "when": "view == hush.workspace && viewItem =~ /^project/",
+          "group": "1_actions@1"
+        },
+        {
+          "command": "hush.project.unlink",
+          "when": "view == hush.workspace && viewItem =~ /^project.*\\.linked/",
+          "group": "9_link@1"
+        },
+        {
+          "command": "hush.suggestion.link",
+          "when": "view == hush.workspace && viewItem == suggestion",
+          "group": "inline@1"
+        },
+        {
+          "command": "hush.suggestion.dismiss",
+          "when": "view == hush.workspace && viewItem == suggestion",
+          "group": "inline@2"
+        },
+        {
+          "command": "hush.version.compare",
+          "when": "view == hush.workspace && viewItem =~ /^version/",
+          "group": "inline@1"
+        },
+        {
+          "command": "hush.version.restore",
+          "when": "view == hush.workspace && viewItem == version",
+          "group": "inline@2"
+        },
+        {
+          "command": "hush.version.compare",
+          "when": "view == hush.workspace && viewItem =~ /^version/",
+          "group": "1_actions@1"
+        },
+        {
+          "command": "hush.version.restore",
+          "when": "view == hush.workspace && viewItem == version",
+          "group": "1_actions@2"
+        },
+        {
+          "command": "hush.project.rename",
+          "when": "view == hush.workspace && viewItem =~ /^project.*backedUp/",
+          "group": "9_link@0"
+        },
+        {
+          "command": "hush.project.rename",
+          "when": "view == hush.cloud && viewItem == cloudProject",
+          "group": "1_actions@3"
         }
       ]
     },

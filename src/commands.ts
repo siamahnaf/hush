@@ -1,18 +1,20 @@
 import * as vscode from "vscode";
 import { SCHEME } from "./constants";
 import { Session } from "./session";
+import { DriveRevision } from "./drive/client";
 import { BatchResult, CloudProject, EnvFile, Project, SyncEngine } from "./sync/engine";
 import { showFileMenu } from "./ui/actions";
 import { ENV_EDITOR } from "./ui/envEditor";
-import { closeCompare, compare, parseCloudUri } from "./ui/conflict";
+import { closeCompare, cloudUri, compare, parseCloudUri } from "./ui/conflict";
 import { showHistory } from "./ui/history";
-import { MIN_PASSPHRASE, Sidebar } from "./ui/sidebar";
-import { errorMessage, plural } from "./util";
+import { LinkPanel } from "./ui/linkPanel";
+import { MIN_PASSPHRASE, SetupView } from "./ui/setupView";
+import { basename, errorMessage, plural } from "./util";
 
 const MENU_VARIANTS = ["synced", "pending", "busy", "remote", "conflict", "error", "none", "setup"];
 const RESET_PHRASE = "delete my backups";
 
-export function registerCommands(ctx: vscode.ExtensionContext, session: Session, engine: SyncEngine, sidebar: Sidebar, log: vscode.LogOutputChannel): void {
+export function registerCommands(ctx: vscode.ExtensionContext, session: Session, engine: SyncEngine, setupView: SetupView, log: vscode.LogOutputChannel): void {
   const register = (id: string, run: (arg?: unknown, selected?: unknown) => unknown) => {
     ctx.subscriptions.push(
       vscode.commands.registerCommand(id, async (arg?: unknown, selected?: unknown) => {
@@ -26,12 +28,13 @@ export function registerCommands(ctx: vscode.ExtensionContext, session: Session,
       }),
     );
   };
-  const setup = () => sidebar.show();
+  const setup = () => setupView.show();
 
   //General
   register("hush.setup", setup);
   register("hush.unlock", setup);
   register("hush.refresh", () => engine.checkRemote());
+  register("hush.refreshing", () => undefined);
   register("hush.learnMore", () => vscode.commands.executeCommand("markdown.showPreview", vscode.Uri.joinPath(ctx.extensionUri, "README.md")));
   register("hush.openEditor", (arg) => {
     const uri = targetUri(arg);
@@ -147,12 +150,75 @@ export function registerCommands(ctx: vscode.ExtensionContext, session: Session,
     if (choice === "Open folder") await vscode.commands.executeCommand("vscode.openFolder", target, { forceNewWindow: true });
   });
 
+  register("hush.cloud.link", async (arg) => {
+    const cloud = (arg as { cloud?: CloudProject } | undefined)?.cloud;
+    if (!cloud) return;
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    if (!folders.length) throw new Error("Open the folder you want to link first, then link it.");
+    const folder =
+      folders.length === 1
+        ? folders[0]
+        : (
+            await vscode.window.showQuickPick(
+              folders.map((item) => ({ label: `$(root-folder) ${item.name}`, folder: item })),
+              { title: `Link ${cloud.name}`, placeHolder: "Which folder should use these backups?" },
+            )
+          )?.folder;
+    if (folder) LinkPanel.show(ctx, engine, folder, cloud.projectId);
+  });
+
+  register("hush.suggestion.link", (arg) => {
+    const project = (arg as { project?: Project } | undefined)?.project;
+    if (project?.suggestion) LinkPanel.show(ctx, engine, project.folder, project.suggestion.projectId);
+  });
+  register("hush.suggestion.dismiss", async (arg) => {
+    const project = (arg as { project?: Project } | undefined)?.project;
+    if (project?.suggestion) await engine.dismissSuggestion(project.folder, project.suggestion.projectId);
+  });
+
+  register("hush.project.rename", async (arg) => {
+    const target = arg as { project?: Project; cloud?: CloudProject } | undefined;
+    const projectId = target?.cloud?.projectId ?? target?.project?.projectId;
+    if (!projectId) return;
+    const current = target?.cloud?.name ?? target?.project?.driveName ?? target?.project?.name;
+    const name = await vscode.window.showInputBox({
+      title: "Rename project in Google Drive",
+      prompt: "Your other computers see this name too. Matching keeps working after a rename.",
+      value: current,
+      validateInput: (value) => (value.trim() ? undefined : "Enter a name."),
+    });
+    if (!name?.trim() || name.trim() === current) return;
+    await engine.renameProject(projectId, name.trim());
+    vscode.window.setStatusBarMessage(`$(check) Renamed to ${name.trim()} in Google Drive`, 4000);
+  });
+
+  //Version history
+  register("hush.version.compare", async (arg) => {
+    const node = arg as { file?: EnvFile; revision?: DriveRevision } | undefined;
+    if (!node?.file || !node.revision) return;
+    const when = new Date(node.revision.modifiedTime).toLocaleString();
+    if (node.file.exists) await vscode.commands.executeCommand("vscode.diff", cloudUri(node.file.uri, node.revision.id), node.file.uri, `${basename(node.file.uri)} (${when} ↔ This device)`);
+    else await vscode.window.showTextDocument(cloudUri(node.file.uri, node.revision.id), { preview: true });
+  });
+  register("hush.version.restore", async (arg) => {
+    const node = arg as { file?: EnvFile; revision?: DriveRevision } | undefined;
+    if (!node?.file || !node.revision) return;
+    const file = node.file;
+    const when = new Date(node.revision.modifiedTime).toLocaleString();
+    const confirm = await vscode.window.showWarningMessage(
+      `Restore ${file.relPath} to the version from ${when}?`,
+      { modal: true, detail: "The file on this computer is replaced, and the restored version is backed up as the newest version. Nothing is lost: the current version stays in the history." },
+      "Restore",
+    );
+    if (confirm && (await engine.restoreVersion(file.uri, node.revision.id))) vscode.window.setStatusBarMessage(`$(check) Restored ${file.relPath}`, 4000);
+  });
+
   register("hush.project.unlink", async (arg) => {
     const folder = folderFromArg(arg);
     if (!folder) return;
     const confirm = await vscode.window.showWarningMessage(
       `Unlink ${folder.name}?`,
-      { modal: true, detail: `${folder.name} goes back to being matched by its git remote or folder name. The linked backups stay in Drive, listed under the Drive tab.` },
+      { modal: true, detail: `${folder.name} goes back to being matched by its git remote or folder name. The linked backups stay in Drive under Other Projects in Drive.` },
       "Unlink",
     );
     if (confirm) await engine.unlinkFolder(folder);

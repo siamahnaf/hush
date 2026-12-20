@@ -1,30 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffKeys, envKeys, isLikelySameProject, parentDirs, pathScore, similarNames } from "../src/sync/match";
-
-describe("envKeys", () => {
-  it("reads keys, skips comments and keeps the last value", () => {
-    const keys = envKeys("# db\nDATABASE_URL=postgres://a\nexport API_KEY = abc\n\nAPI_KEY=xyz\nnot a key\n");
-    expect([...keys.keys()]).toEqual(["DATABASE_URL", "API_KEY"]);
-    expect(keys.get("API_KEY")).toBe("xyz");
-  });
-});
-
-describe("diffKeys", () => {
-  it("marks changed, added and removed keys", () => {
-    const local = envKeys("A=1\nB=2\nC=3");
-    const cloud = envKeys("A=1\nB=9\nD=4");
-    expect(diffKeys(local, cloud)).toEqual([
-      { name: "A", state: "same" },
-      { name: "B", state: "changed" },
-      { name: "C", state: "added" },
-      { name: "D", state: "removed" },
-    ]);
-  });
-
-  it("treats a single side as unchanged", () => {
-    expect(diffKeys(envKeys("A=1"), undefined)).toEqual([{ name: "A", state: "same" }]);
-  });
-});
+import { isLikelySameProject, parentDirs, pathScore, similarNames } from "../src/sync/match";
 
 describe("pathScore", () => {
   it("scores how much of the cloud layout is present", () => {

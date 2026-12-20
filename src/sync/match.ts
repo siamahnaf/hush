@@ -1,34 +1,3 @@
-export type KeyState = "same" | "changed" | "added" | "removed";
-
-export interface KeyDiff {
-  name: string;
-  state: KeyState;
-}
-
-const LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*)$/;
-
-//KEY=value pairs of a .env file; later lines win like dotenv
-export function envKeys(text: string | undefined): Map<string, string> {
-  const keys = new Map<string, string>();
-  if (!text) return keys;
-  for (const line of text.split(/\r?\n/)) {
-    const match = line.match(LINE);
-    if (match) keys.set(match[1], match[2].trim());
-  }
-  return keys;
-}
-
-//Names only: values never leave the extension host
-export function diffKeys(local: Map<string, string> | undefined, cloud: Map<string, string> | undefined): KeyDiff[] {
-  const names = new Set([...(local?.keys() ?? []), ...(cloud?.keys() ?? [])]);
-  return [...names].map((name) => {
-    if (!local || !cloud) return { name, state: "same" as const };
-    if (!cloud.has(name)) return { name, state: "added" as const };
-    if (!local.has(name)) return { name, state: "removed" as const };
-    return { name, state: local.get(name) === cloud.get(name) ? ("same" as const) : ("changed" as const) };
-  });
-}
-
 export interface PathScore {
   matched: number;
   total: number;

@@ -9,7 +9,6 @@ export const SECRET_VAULT = "hush.vault.keys";
 export const STATE_EMAIL = "hush.account.email";
 export const STATE_ONBOARDED = "hush.onboarded";
 export const STATE_PROJECT_LINKS = "hush.projectLinks";
-export const STATE_ACTIVITY = "hush.activity";
 
 //Workspace State
 export const STATE_RECORDS = "hush.records";

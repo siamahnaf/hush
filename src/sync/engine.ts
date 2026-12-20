@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import * as vscode from "vscode";
 import { settings } from "../config";
-import { STATE_ACTIVITY, STATE_DISMISSED, STATE_LINKS, STATE_PROJECT_LINKS, STATE_RECORDS, STATE_UNTRACKED } from "../constants";
+import { STATE_DISMISSED, STATE_LINKS, STATE_PROJECT_LINKS, STATE_RECORDS, STATE_UNTRACKED } from "../constants";
 import { FileHeader, fileAad, infoAad, openFile, openJson, sealFile, sealJson } from "../crypto/envelope";
 import { candidateKeys, deriveId, sha256Hex, VaultKeys } from "../crypto/vault";
 import { DriveRevision } from "../drive/client";
@@ -11,7 +11,7 @@ import { Session } from "../session";
 import { errorMessage, isDirectory, isDirty, isSafeRelativePath, joinRelative, plural, readLocal, relativePath, writeLocal } from "../util";
 import { addToGitignore, discover, isGitIgnored } from "./discovery";
 import { detectIdentity } from "./identity";
-import { diffKeys, envKeys, isLikelySameProject, KeyDiff, parentDirs, pathScore, similarNames } from "./match";
+import { isLikelySameProject, parentDirs, pathScore, similarNames } from "./match";
 
 export type FileStatus =
   | "synced"
@@ -82,22 +82,6 @@ export interface CloudFile {
   device?: string;
 }
 
-export interface Activity {
-  at: string;
-  kind: "push" | "pull" | "conflict" | "link" | "rename" | "restore" | "delete";
-  text: string;
-  project: string;
-  device?: string;
-}
-
-export interface FileDetail {
-  keys: KeyDiff[];
-  size: number;
-  remoteDevice?: string;
-  remoteSavedAt?: string;
-  revisions: { id: string; modifiedTime: string; keepForever: boolean }[];
-}
-
 export type LinkFileState = "new" | "same" | "differs" | "noFolder";
 
 export interface LinkPlan {
@@ -157,7 +141,6 @@ const PUSH_DELAY = 1500;
 const REFRESH_DELAY = 800;
 const RETRY_DELAYS = [5, 15, 60, 300];
 const LINK_ID = "id:";
-const MAX_ACTIVITY = 200;
 const MAX_SUGGEST_FILES = 60;
 
 export class SyncEngine implements vscode.Disposable {
@@ -177,6 +160,7 @@ export class SyncEngine implements vscode.Disposable {
   private refreshAgain = false;
   private refreshTimer?: NodeJS.Timeout;
   loadedOnce = false;
+  private checking = false;
   offline = false;
   lastChecked?: string;
   private readonly emitter = new vscode.EventEmitter<void>();
@@ -211,12 +195,9 @@ export class SyncEngine implements vscode.Disposable {
   }
 
   get loading(): boolean {
-    return !!this.refreshing;
+    return this.checking || !!this.refreshing;
   }
 
-  get activity(): Activity[] {
-    return this.ctx.globalState.get<Activity[]>(STATE_ACTIVITY, []);
-  }
 
   //Refresh
   refresh(): Promise<void> {
@@ -242,11 +223,19 @@ export class SyncEngine implements vscode.Disposable {
     this.refreshTimer = setTimeout(() => void this.refresh(), REFRESH_DELAY);
   }
 
+  //Shows as loading from the first moment, before the vault check round trip finishes
   async checkRemote(): Promise<void> {
     if (this.session.state !== "unlocked") return;
-    await this.session.verify();
-    this.infoCache.clear();
-    await this.refresh();
+    this.checking = true;
+    this.fire();
+    try {
+      await this.session.verify();
+      this.infoCache.clear();
+      await this.refresh();
+    } finally {
+      this.checking = false;
+      this.fire();
+    }
     await this.handleRemoteChanges();
   }
 
@@ -599,7 +588,6 @@ export class SyncEngine implements vscode.Disposable {
       const uploaded = await this.store.uploadFile(folderId, file.fileId, blob, current?.driveId);
       this.remember(uploaded, header, localHash);
       await this.markSynced(file, localHash, uploaded);
-      void this.note("push", `Backed up ${file.relPath}`, project.name);
       return true;
     } catch (error) {
       this.fail(file, error, "push", opts.quiet);
@@ -649,7 +637,6 @@ export class SyncEngine implements vscode.Disposable {
       file.exists = true;
       file.localHash = cloudHash;
       await this.markSynced(file, cloudHash, current);
-      void this.note("pull", `Pulled ${file.relPath}`, project.name, header.device);
       return true;
     } catch (error) {
       this.fail(file, error, "pull", opts.quiet);
@@ -749,7 +736,6 @@ export class SyncEngine implements vscode.Disposable {
     const result = await this.batch(targets, (file) =>
       keep.has(file.relPath) ? this.push(file.uri, { force: true, quiet: true }) : this.pull(file.uri, { force: true, quiet: true }),
     );
-    void this.note("link", `Linked ${folder.name} to ${cloud.name}`, folder.name);
     if (settings().autoPush) await this.pushAll(folder);
     return result;
   }
@@ -777,7 +763,6 @@ export class SyncEngine implements vscode.Disposable {
     const project = this.projects.find((item) => item.projectId === projectId);
     const info = (await this.projectInfo(remote, keys)) ?? { v: 1, name, identity: project?.identity ?? "" };
     await this.saveInfo(remote, { ...info, name }, keys);
-    void this.note("rename", `Renamed ${info.name} to ${name}`, name);
     await this.refresh();
   }
 
@@ -809,30 +794,7 @@ export class SyncEngine implements vscode.Disposable {
     await this.store.deleteFile(cloud.folderId);
     this.store.reset();
     this.infoCache.delete(cloud.folderId);
-    void this.note("delete", `Deleted ${cloud.name} from Google Drive`, cloud.name);
     await this.refresh();
-  }
-
-  //Detail
-  async fileDetail(uri: vscode.Uri): Promise<FileDetail> {
-    const keys = this.requireKeys();
-    const file = this.fileFor(uri);
-    if (!file) throw new Error("Hush isn't backing up this file.");
-    const local = file.exists ? await readLocal(uri) : undefined;
-    let cloud: { header: FileHeader; content: Buffer } | undefined;
-    let revisions: DriveRevision[] = [];
-    if (file.remote) {
-      cloud = await this.openRemote(file.projectId, file.fileId, file.remote.driveId, keys);
-      this.remember(file.remote, cloud.header, sha256Hex(cloud.content));
-      revisions = await this.store.revisions(file.remote.driveId);
-    }
-    return {
-      keys: diffKeys(local ? envKeys(local.toString("utf8")) : undefined, cloud ? envKeys(cloud.content.toString("utf8")) : undefined),
-      size: local?.length ?? cloud?.content.length ?? 0,
-      remoteDevice: cloud?.header.device,
-      remoteSavedAt: cloud?.header.savedAt,
-      revisions: revisions.map((revision) => ({ id: revision.id, modifiedTime: revision.modifiedTime, keepForever: !!revision.keepForever })),
-    };
   }
 
   //History
@@ -853,7 +815,6 @@ export class SyncEngine implements vscode.Disposable {
     await this.store.keepRevision(current.driveId, revisionId).catch(() => undefined);
     await writeLocal(uri, content);
     file.exists = true;
-    void this.note("restore", `Restored an older ${file.relPath}`, file.folder.name);
     return this.push(uri, { force: true });
   }
 
@@ -927,7 +888,6 @@ export class SyncEngine implements vscode.Disposable {
       if (file.exists) keepLocal.push([file.uri, false]);
     }
     await this.ctx.workspaceState.update(STATE_RECORDS, records);
-    if (deleted) void this.note("delete", `Deleted ${plural(deleted, "backup")}`, uris.length ? (this.fileFor(uris[0])?.folder.name ?? "") : "");
     if (keepLocal.length) await this.setTracked(keepLocal);
     else await this.refresh();
     return deleted;
@@ -991,7 +951,6 @@ export class SyncEngine implements vscode.Disposable {
   private raiseConflict(file: EnvFile): void {
     if (this.notifiedConflicts.has(file.key)) return;
     this.notifiedConflicts.add(file.key);
-    void this.note("conflict", `${file.relPath} changed here and in the cloud`, file.folder.name);
     void vscode.window
       .showWarningMessage(`${file.relPath} changed on this device and in the cloud. Auto-backup is paused for this file.`, "Compare", "Keep this device", "Use cloud")
       .then((choice) => {
@@ -1012,11 +971,6 @@ export class SyncEngine implements vscode.Disposable {
     this.headerCache.clear();
     this.infoCache.clear();
     await this.ctx.workspaceState.update(STATE_RECORDS, undefined);
-  }
-
-  private async note(kind: Activity["kind"], text: string, project: string, device = os.hostname()): Promise<void> {
-    const next: Activity[] = [{ at: new Date().toISOString(), kind, text, project, device }, ...this.activity].slice(0, MAX_ACTIVITY);
-    await this.ctx.globalState.update(STATE_ACTIVITY, next);
   }
 
   private async markSynced(file: EnvFile, localHash: string, remote: RemoteFile): Promise<void> {
@@ -1054,6 +1008,8 @@ export class SyncEngine implements vscode.Disposable {
       file.remoteDevice = file.remote ? this.headerCache.get(revKey(file.remote))?.device : undefined;
     }
     void vscode.commands.executeCommand("setContext", "hush.hasFiles", this.files.length > 0);
+    void vscode.commands.executeCommand("setContext", "hush.loaded", this.loadedOnce);
+    void vscode.commands.executeCommand("setContext", "hush.loading", this.loading);
     this.emitter.fire();
   }
 

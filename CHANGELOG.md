@@ -2,15 +2,18 @@
 
 ## 2.0.0
 
-- The Hush sidebar is now one visual view with Workspace, Drive and Activity tabs, replacing the three tree views.
-- Setup and unlocking happen right in the sidebar instead of an editor tab.
-- Click a file to see its keys (values stay hidden), how it compares with Drive, and its version history with restore.
-- Linking a Drive project to a folder checks the folder structure first and shows what will be pulled, kept or skipped. Linked nested `.env` files are pulled to their own folders, and the project can be renamed in Drive to match the folder.
-- Renamed or moved folders keep their backups: projects remember earlier names and remotes, and links now survive opening the folder from another workspace.
-- Hush suggests the right Drive project when a folder with no backups matches one.
-- Loading and refresh progress show in the sidebar, along with an offline notice.
-- Projects with the same name in Drive are marked.
-- Fixed: setup said no .env files were found while the workspace was still being scanned.
+- Setup and unlocking happen in the Hush sidebar instead of an editor tab.
+- Expand any backed-up file in This Workspace to see its version history. Compare or restore any version from there.
+- Linking a Drive project to a folder now opens a confirm screen that checks the folder structure first. It shows which files will be pulled, which are identical and which differ, lets you keep yours or use the cloud copy, and can create missing folders. Nested `.env` files are pulled to their own folders, and the project can be renamed in Drive to match the folder.
+- Renamed or moved folders keep their backups: projects remember earlier names and remotes, and links now survive opening the folder from another workspace. Links to deleted projects are cleaned up.
+- When a folder with no backups matches a project in your Drive, Hush suggests linking them.
+- Rename a project in Google Drive from This Workspace or Other Projects in Drive.
+- Projects in Drive with the same name show their git remote or "folder" so you can tell them apart.
+- Loading and refresh progress show on the Hush views, along with an offline notice. The refresh button turns into a spinner the moment you click it.
+- Files and Drive projects expand at once and show a loading row while their versions or file list come from Google Drive.
+- Delete buttons on files with a backup in Drive and on projects in Other Projects in Drive.
+- Every row in the Hush views has a tooltip.
+- Fixed: setup said no .env files were found while the workspace was still being scanned, or when every file was only in Drive.
 - Fixed: the Done button in setup stopped backing up your files instead of closing setup.
 
 ## 1.0.5
