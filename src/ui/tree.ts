@@ -21,19 +21,17 @@ type Fetch<T> = { state: "loading" } | { state: "done"; value: T } | { state: "e
 
 const RETRY_AFTER = 30_000;
 
-function lazy<T>(cache: Map<string, Fetch<T>>, key: string, viewId: string, load: () => Promise<T>, changed: () => void): Fetch<T> {
+function lazy<T>(cache: Map<string, Fetch<T>>, key: string, load: () => Promise<T>, changed: () => void): Fetch<T> {
   const entry = cache.get(key);
   if (entry && !(entry.state === "error" && Date.now() - entry.at > RETRY_AFTER)) return entry;
   const loading: Fetch<T> = { state: "loading" };
   cache.set(key, loading);
-  void vscode.window.withProgress({ location: { viewId } }, async () => {
-    try {
-      cache.set(key, { state: "done", value: await load() });
-    } catch (error) {
-      cache.set(key, { state: "error", message: errorMessage(error), at: Date.now() });
-    }
-    changed();
-  });
+  void load()
+    .then(
+      (value) => cache.set(key, { state: "done", value }),
+      (error) => cache.set(key, { state: "error", message: errorMessage(error), at: Date.now() }),
+    )
+    .then(changed);
   return loading;
 }
 
@@ -92,7 +90,7 @@ class WorkspaceTree implements vscode.TreeDataProvider<WorkspaceNode> {
   //Cached per Drive revision, so tree refreshes don't refetch the history of every expanded file
   private versionNodes(file: EnvFile): WorkspaceNode[] {
     if (!file.remote) return [];
-    const result = lazy(this.versions, `${file.key}@${file.remote.rev}`, "hush.workspace", () => this.engine.revisions(file.uri), () => this.refresh());
+    const result = lazy(this.versions, `${file.key}@${file.remote.rev}`, () => this.engine.revisions(file.uri), () => this.refresh());
     if (result.state === "loading") return [{ kind: "note", id: `${file.key}:loading`, label: "Loading versions…", loading: true }];
     if (result.state === "error") return [{ kind: "note", id: `${file.key}:error`, label: `Couldn't load versions: ${result.message}` }];
     if (!result.value.length) return [{ kind: "note", id: `${file.key}:none`, label: "No versions yet" }];
@@ -203,7 +201,7 @@ class CloudTree implements vscode.TreeDataProvider<CloudNode> {
     if (!node) return this.engine.cloud.map((cloud) => ({ kind: "cloudProject", cloud }));
     if (node.kind === "cloudProject") {
       const { cloud } = node;
-      const result = lazy(this.files, `${cloud.projectId}@${cloud.updatedAt ?? ""}@${cloud.fileCount}`, "hush.cloud", () => this.engine.cloudFiles(cloud), () => this.refresh());
+      const result = lazy(this.files, `${cloud.projectId}@${cloud.updatedAt ?? ""}@${cloud.fileCount}`, () => this.engine.cloudFiles(cloud), () => this.refresh());
       if (result.state === "loading") return [{ kind: "cloudNote", id: `${cloud.projectId}:loading`, label: "Decrypting file list…", loading: true }];
       if (result.state === "error") return [{ kind: "cloudNote", id: `${cloud.projectId}:error`, label: `Couldn't load files: ${result.message}` }];
       return result.value.map((file) => ({ kind: "cloudFile", cloud, file }));
@@ -287,22 +285,9 @@ export function registerTrees(engine: SyncEngine, session: Session): vscode.Disp
   const cloudView = vscode.window.createTreeView("hush.cloud", { treeDataProvider: cloud });
   const accountView = vscode.window.createTreeView("hush.account", { treeDataProvider: account });
 
-  //Native progress bar on both views while Hush checks Google Drive
-  let stopProgress: (() => void) | undefined;
-  const trackProgress = () => {
-    if (engine.loading && !stopProgress) {
-      const done = new Promise<void>((resolve) => (stopProgress = resolve));
-      for (const viewId of ["hush.workspace", "hush.cloud"]) void vscode.window.withProgress({ location: { viewId } }, () => done);
-    } else if (!engine.loading && stopProgress) {
-      stopProgress();
-      stopProgress = undefined;
-    }
-  };
-
   let lastCloud = engine.cloud;
   let lastState = session.state;
   const update = () => {
-    trackProgress();
     workspace.refresh();
     account.refresh();
     if (engine.cloud !== lastCloud || session.state !== lastState) {
@@ -317,5 +302,5 @@ export function registerTrees(engine: SyncEngine, session: Session): vscode.Disp
     workspaceView.badge = attention ? { value: attention, tooltip: `${plural(attention, "file")} need attention` } : undefined;
   };
 
-  return [workspaceView, cloudView, accountView, engine.onDidChange(update), session.onDidChange(update), { dispose: () => stopProgress?.() }];
+  return [workspaceView, cloudView, accountView, engine.onDidChange(update), session.onDidChange(update)];
 }

@@ -204,7 +204,7 @@ export class SetupView implements vscode.WebviewViewProvider, vscode.Disposable 
     const selected = new Set(keys);
     await this.engine.setTracked(this.engine.files.filter((file) => file.exists).map((file): [vscode.Uri, boolean] => [file.uri, selected.has(file.key)]));
     await vscode.workspace.getConfiguration("hush").update("autoPush", autoPush, vscode.ConfigurationTarget.Global);
-    const result = await vscode.window.withProgress({ location: { viewId: SETUP_VIEW }, title: "Backing up" }, () => this.engine.pushAll());
+    const result = await this.engine.pushAll();
     this.setOnboarding(false);
     const parts = [`Backed up ${plural(result.done, "file")}.`];
     if (result.conflicts) parts.push(`${plural(result.conflicts, "file")} changed here and in the cloud.`);
@@ -214,7 +214,7 @@ export class SetupView implements vscode.WebviewViewProvider, vscode.Disposable 
   }
 
   private async restoreAll(): Promise<void> {
-    const result = await vscode.window.withProgress({ location: { viewId: SETUP_VIEW }, title: "Restoring" }, () => this.engine.pullAll());
+    const result = await this.engine.pullAll();
     vscode.window.setStatusBarMessage(`$(cloud-download) Restored ${plural(result.done, "file")}`, 5000);
     if (!this.engine.files.some((file) => file.exists && file.tracked && !file.remote)) this.setOnboarding(false);
     else await this.post();

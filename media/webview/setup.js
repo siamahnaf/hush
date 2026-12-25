@@ -212,6 +212,7 @@
     },
     restoreAll: (el) => {
       el.disabled = true;
+      el.textContent = "Restoring…";
       send("restoreAll");
     },
   };

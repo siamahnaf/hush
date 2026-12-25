@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+
+- The Hush icon in the activity bar no longer shows a spinning badge during background checks. Loading shows only inside the Hush views.
+
 ## 2.0.0
 
 - Setup and unlocking happen in the Hush sidebar instead of an editor tab.
